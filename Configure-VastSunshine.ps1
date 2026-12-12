@@ -5,7 +5,11 @@ param(
     [switch]$SkipStorage,
     [switch]$CheckOnly,
     [switch]$FillMissing,
-    [string]$Mode
+    [switch]$AutoConfig,
+    [ValidateSet('1','2')]
+    [string]$Mode,
+    [ValidateSet('both','selkies','sunshine')]
+    [string]$Viewer
 )
 
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -16,6 +20,8 @@ $ErrorActionPreference = 'Stop'
 
 $script:DefaultCloudGamingImage = 'ghcr.io/randbendhum/cloud-gaming-vm:latest'
 $script:FallbackSunshineImage = 'ghcr.io/games-on-whales/sunshine:edge'
+$script:FallbackVastTemplateName = 'Ubuntu 22.04 VM'
+$script:FallbackVastTemplateHash = 'bd5df81513efccd9b0751c72326acb9b'
 
 # Prepare la session PowerShell actuelle. Aucun secret n'est ecrit dans ce fichier,
 # affiche a l'ecran, ou passe sur une ligne de commande. Aucune instance n'est creee.
@@ -157,6 +163,221 @@ function Set-CloudGamingImage {
     return $resolvedImage
 }
 
+function Find-VastVmTemplate {
+    param([string]$Name = $script:FallbackVastTemplateName)
+
+    if (-not (Get-Command vastai -ErrorAction SilentlyContinue)) { return $null }
+    try {
+        $rawOutput = @(& vastai search templates '' --raw 2>$null)
+        if ($LASTEXITCODE -ne 0) { return $null }
+        if ($rawOutput.Count -eq 0) { return $null }
+
+        $json = ($rawOutput -join "`n")
+        if ([string]::IsNullOrWhiteSpace($json)) { return $null }
+        $templates = ConvertFrom-Json -InputObject $json
+
+        foreach ($candidate in @($templates)) {
+            $candidateName = if ($null -ne $candidate.name) { $candidate.name.ToString().Trim() } else { '' }
+            $candidateImage = if ($null -ne $candidate.image) { $candidate.image.ToString() } else { '' }
+            if ($candidateName -ne $Name) { continue }
+            if ($candidateImage -notmatch '(?i)vastai/kvm') { continue }
+
+            $extraFilters = ''
+            if ($null -ne $candidate.extra_filters) {
+                if ($candidate.extra_filters -is [string]) { $extraFilters = $candidate.extra_filters }
+                else { $extraFilters = $candidate.extra_filters | ConvertTo-Json -Compress }
+            }
+
+            $isRequiredVmTemplate = $extraFilters -match 'vms_enabled'
+            if (-not $isRequiredVmTemplate) { continue }
+
+            return $candidate
+        }
+    }
+    catch { return $null }
+    return $null
+}
+
+function Test-VastVmTemplateAvailable {
+    return [bool](Find-VastVmTemplate)
+}
+
+function Get-VastVmTemplateHash {
+    $template = Find-VastVmTemplate
+    if ($template -and -not [string]::IsNullOrWhiteSpace([string]$template.hash_id)) { return [string]$template.hash_id }
+    return $script:FallbackVastTemplateHash
+}
+
+function New-VastVmCreateInstanceCommand {
+    param([string]$OfferId = '<ID_RESCANNE>')
+
+    if ([string]::IsNullOrWhiteSpace($OfferId)) { $OfferId = '<ID_RESCANNE>' }
+    $offerArgument = "'" + $OfferId.Replace("'", "''") + "'"
+    $templateHash = Get-VastVmTemplateHash
+
+    $parts = @(
+        'vastai create instance', $offerArgument,
+        '--template_hash', $templateHash,
+        '--disk', '60',
+        '--ssh'
+    )
+    return ($parts -join ' ')
+}
+
+function Find-VastVmMatchingOffers {
+    if (-not (Get-Command vastai -ErrorAction SilentlyContinue)) { return @() }
+
+    try {
+        $query = 'vms_enabled==True num_gpus=1 verified=True rentable=true dph_total<=0.50 disk_space>=60 gpu_ram>=8 gpu_arch=nvidia'
+        $rawOutput = @(& vastai search offers $query --raw 2>$null)
+        if ($LASTEXITCODE -ne 0) { return @() }
+        if ($rawOutput.Count -eq 0) { return @() }
+
+        $json = ($rawOutput -join "`n")
+        if ([string]::IsNullOrWhiteSpace($json)) { return @() }
+        $offers = ConvertFrom-Json -InputObject $json
+        $matchingOffers = @()
+
+        foreach ($offer in @($offers)) {
+            $propertyNames = @($offer.PSObject.Properties.Name)
+            $price = [double]$offer.dph_total
+            $effectiveDph = if ($propertyNames -contains 'effectiveDph') { [double]$offer.effectiveDph }
+                elseif ($propertyNames -contains 'dph_total_adj') { [double]$offer.dph_total_adj }
+                else { $price }
+
+            $matchingProjectFilters = $null
+            if ($propertyNames -contains 'matchingProjectFilters') { $matchingProjectFilters = [bool]$offer.matchingProjectFilters }
+
+            $verification = if ($propertyNames -contains 'verification') { [string]$offer.verification } else { '' }
+            $isVerified = (($propertyNames -contains 'verified') -and [bool]$offer.verified) -or $verification -eq 'verified'
+            if ($price -gt 0.50 -or $effectiveDph -gt 0.50) { continue }
+            if ([int]$offer.num_gpus -ne 1) { continue }
+            if (-not $isVerified -or -not [bool]$offer.vms_enabled) { continue }
+            if ([double]$offer.disk_space -lt 60) { continue }
+            if ([double]$offer.gpu_ram -lt 8192) { continue }
+            if ($propertyNames -contains 'gpu_arch' -and [string]$offer.gpu_arch -and [string]$offer.gpu_arch -ne 'nvidia') { continue }
+            if ($matchingProjectFilters -eq $false) { continue }
+            if ([string]$offer.gpu_name -notmatch '(?i)RTX') { continue }
+
+            $country = if ($propertyNames -contains 'geolocation') { [string]$offer.geolocation } else { '' }
+            $vramGb = [math]::Round(([double]$offer.gpu_ram / 1024), 1)
+            $matchingOffers += [pscustomobject]@{
+                id = $offer.id
+                gpu = [string]$offer.gpu_name
+                num_gpus = [int]$offer.num_gpus
+                vram_gb = $vramGb
+                disk_gb = [double]$offer.disk_space
+                dph_total = [double]$offer.dph_total
+                effectiveDph = [double]$effectiveDph
+                verified = $isVerified
+                vms_enabled = [bool]$offer.vms_enabled
+                matchingProjectFilters = if ($null -eq $matchingProjectFilters) { 'NOT_EXPOSED' } else { $matchingProjectFilters }
+                localMatchingProjectFilters = $true
+                serverMatchingProjectFilters = $true
+                country = $country
+            }
+        }
+
+        return @($matchingOffers | Sort-Object dph_total,effectiveDph)
+    }
+    catch { return @() }
+}
+
+function Show-CloudGamingAutoConfig {
+    Write-Output ''
+    Write-Output '==================== AUTOCONFIG PROPOSALS ===================='
+    Write-Output 'Propositions read-only ; rien n est cree, installe, detruit, ni execute. Confirmation explicite requise.'
+    Write-Output ''
+
+    $desktopTemplate = Find-VastVmTemplate -Name 'Ubuntu Desktop (VM)'
+    $serverTemplate = Find-VastVmTemplate -Name 'Ubuntu 22.04 VM'
+    $template = if ($desktopTemplate) { $desktopTemplate } elseif ($serverTemplate) { $serverTemplate } else { $null }
+    $templateName = if ($desktopTemplate) { 'Ubuntu Desktop (VM)' } elseif ($serverTemplate) { 'Ubuntu 22.04 VM' } else { 'UNSET' }
+    $templateHash = if ($template -and -not [string]::IsNullOrWhiteSpace([string]$template.hash_id)) { [string]$template.hash_id } else { '<HASH_ID_TEMPLATE_VM>' }
+
+    Write-Output '[1] TEMPLATE VM AVEC PRIVILEGES'
+    Write-Output "  VastAutoTemplate=$templateName"
+    Write-Output "  VastAutoTemplateHash=$templateHash"
+    Write-Output '  Requis provider/template : vms_enabled=true ; privileged/CAP_SYS_ADMIN/CAP_NET_ADMIN ; /dev/net/tun ; GPU runtime NVIDIA.'
+    if ($desktopTemplate) { Write-Output '  Xorg/Xvfb=OK probable : Ubuntu Desktop (VM) ; verifier DISPLAY/socket dans VM.' }
+    else { Write-Output '  Xorg/Xvfb=A INSTALLER OU VERIFIER dans VM ; Ubuntu Desktop (VM) non trouve.' }
+    Write-Output ''
+
+    $matchingOffers = @(Find-VastVmMatchingOffers)
+    Write-Output '[2] OFFRES VM MATCHING'
+    Write-Output '  Criteres : dph_total <= 0.50 ; effectiveDph <= 0.50 ; verified ; VRAM >= 8 Go ; num_gpus=1 ; disk >= 60 ; vms_enabled ; matchingProjectFilters ; GPU RayTracing=RTX.'
+    Write-Output ("  MATCHING_VM_OFFERS=" + $matchingOffers.Count)
+    Write-Output ("  SHOWING=" + [math]::Min(5, $matchingOffers.Count))
+    if ($matchingOffers.Count -gt 0) {
+        foreach ($offer in ($matchingOffers | Select-Object -First 5)) {
+            Write-Output ("  ID={0} GPU={1} VRAM={2}Go DISK={3}Go PRICE={4}`$/h EFFECTIVE={5} COUNTRY={6} MATCHING_PROJECT_FILTERS={7} SERVER_AND_LOCAL_FILTERS=OK" -f `
+                $offer.id, $offer.gpu, $offer.vram_gb, $offer.disk_gb, $offer.dph_total, $offer.effectiveDph, $offer.country, $offer.matchingProjectFilters)
+        }
+    }
+    else {
+        Write-Output '  Aucune offre matching trouvee sous cap=0.50 ; re-scanner plus tard ou autoriser prix plus haut.'
+    }
+    Write-Output ''
+
+    $offerId = if ($matchingOffers.Count -gt 0) { [string]$matchingOffers[0].id } else { '<ID_RESCANNE>' }
+    $offerArgument = "'" + $offerId.Replace("'", "''") + "'"
+    $createCommand = 'vastai create instance ' + $offerArgument + ' --template_hash ' + $templateHash + ' --disk 60 --ssh'
+
+    Write-Output '[3] COMMANDE VASTAI CREATE - PROPOSEE, PAS EXECUTEE'
+    Write-Output "  # Verifier INSTANCE_COUNT=0, prix max 0.50, offre, template, disque 60."
+    Write-Output "  # Remplacer <ID_RESCANNE> si aucune offre matching n est imprimee ; remplacer <HASH_ID_TEMPLATE_VM> si template introuvable."
+    Write-Output "  $createCommand"
+    Write-Output '  # Confirmation explicite requise avant creation ; instance payante.'
+    Write-Output ''
+
+    $vmSetupScript = Join-Path $PSScriptRoot 'sunshine-vast-vm-setup.sh'
+    $vmSetupStatus = if (Test-Path -LiteralPath $vmSetupScript -PathType Leaf) { 'OK' } else { 'UNSET' }
+    Write-Output '[4] AUTOCONFIG DANS LA VM'
+    Write-Output "  sunshine-vast-vm-setup.sh=$vmSetupStatus"
+    if ($vmSetupStatus -eq 'OK') { Write-Output ("  SourceLocal=" + $vmSetupScript) }
+    Write-Output '  vastai copy local:sunshine-vast-vm-setup.sh <ID_INSTANCE>:/root/sunshine-vast-vm-setup.sh'
+    Write-Output '  vastai execute <ID_INSTANCE> "chmod +x /root/sunshine-vast-vm-setup.sh"'
+    Write-Output '  vastai execute <ID_INSTANCE> "bash /root/sunshine-vast-vm-setup.sh"'
+    Write-Output '  # OU SSH + bash sunshine-vast-vm-setup.sh ; le script verifie puis tente Xvfb, Sunshine, NVIDIA, Tailscale.'
+    Write-Output ''
+    Write-Output '[4b] VIEWERS WEB VAST (SELKIES) - SANS MOONLIGHT'
+    Write-Output "  VIEWER=$env:VIEWER"
+    Write-Output '  Detection seule (ne modifie rien) :'
+    Write-Output '    vastai execute <ID_INSTANCE> "VIEWER_CHECK_ONLY=1 bash /root/sunshine-vast-vm-setup.sh"'
+    Write-Output '  Sortie attendue : INSTANCE_PORTAL_URL / SELKIES_URL / NOVNC_URL (+ INSTANCE_PORTAL=OK SELKIES=OK).'
+    Write-Output '  Le jeton du portail est /etc/environment OPEN_BUTTON_TOKEN ; SHOW_PORTAL_TOKEN=1 pour l imprimer.'
+    Write-Output '  Selkies = image + son (bureau PipeWire uid 1000) ; noVNC = secours image seule.'
+    Write-Output '  VIEWER=selkies saute l installation et le demarrage de Sunshine.'
+    Write-Output ''
+
+    Write-Output '[5] BEST EFFORT / COMMANDES A TESTER DANS VM'
+    Write-Output '  CAP_SYS_ADMIN / CAP_NET_ADMIN : capsh --print ; impossible a ajouter depuis conteneur sans provider/template.'
+    Write-Output '  TUN : test -w /dev/net/tun ; sinon sudo mkdir -p /dev/net ; sudo mknod /dev/net/tun c 10 200 || true ; sudo chmod 666 /dev/net/tun || true ; sudo modprobe tun || true'
+    Write-Output '  TUN fallback Tailscale seul : tailscaled --tun=userspace-networking'
+    Write-Output '  GPU runtime : nvidia-smi ; ls /dev/nvidia* ; verifier /dev/nvidia*, NVIDIA_VISIBLE_DEVICES=all, NVIDIA_DRIVER_CAPABILITIES=all.'
+    Write-Output '  Xorg/Xvfb : Xvfb :0 -screen 0 1920x1080x24 & ; export DISPLAY=:0 ; xdpyinfo -display :0 ; OU choisir Ubuntu Desktop (VM).'
+    Write-Output '  NVENC reel : Xorg NVIDIA + ecran virtuel + GPU ; Xvfb seul ne garantit pas NVENC.'
+    Write-Output ''
+
+    Write-Output '[VERDICT]'
+    Write-Output '  RayTracing=GPU_NAME_RTX ; GPU sans RTX exclus ; test ray tracing app still required.'
+    Write-Output '  matchingProjectFilters=NOT_EXPOSED provider ; SERVER_AND_LOCAL_FILTERS=OK ; verifier provider/console avant paiement.'
+    Write-Output '  CAP_SYS_ADMIN=OK si test VM ; PROVIDER_REQUIRED si UNSET.'
+    Write-Output '  CAP_NET_ADMIN=OK si test VM ; PROVIDER_REQUIRED si UNSET.'
+    Write-Output '  /dev/net/tun=OK si test VM ; PROVIDER_REQUIRED si UNSET ; Tailscale userspace fallback seul pour Tailscale.'
+    Write-Output '  GPU runtime=OK si nvidia-smi + /dev/nvidia* ; PROVIDER_REQUIRED si UNSET.'
+    Write-Output '  Xorg/Xvfb=OK si DISPLAY/socket ; AUTOCONFIG Xvfb sinon ; Xorg NVIDIA/NVENC a verifier.'
+    Write-Output ''
+
+    Write-Output '[6] SI IMPOSSIBLE SUR VAST.AI STANDARD'
+    Write-Output '  - template provider/Vast.ai avec privileged + CAP_SYS_ADMIN + CAP_NET_ADMIN + /dev/net/tun + GPU runtime.'
+    Write-Output '  - VM vms_enabled + Ubuntu Desktop (VM), verifier caps ; sinon contacter Vast.ai support.'
+    Write-Output '  - Docker perso : --cap-add=SYS_ADMIN --cap-add=NET_ADMIN --device=/dev/net/tun --gpus=all --runtime=nvidia.'
+    Write-Output '  - Autre provider / machine owner / image cloud-gaming preconfiguree.'
+    Write-Output '  - Ne pas contourner restriction kernel/container ; CAP_SYS_ADMIN/CAP_NET_ADMIN ne sont pas userland.'
+    Write-Output '=============================================================='
+}
+
 function New-VastCreateInstanceCommand {
     param(
         [string]$OfferId = '<ID_RESCANNE>',
@@ -177,6 +398,7 @@ function New-VastCreateInstanceCommand {
         '--env "-e SUNSHINE_PASS=$env:SUNSHINE_PASS"',
         '--env "-e SETUP_MODE=1"',
         '--env "-e AUTO_RUN_ONSTART=0"',
+        '--env "-e VIEWER=$env:VIEWER"',
         '--env "-e NVIDIA_VISIBLE_DEVICES=all"',
         '--env "-e NVIDIA_DRIVER_CAPABILITIES=all"',
         '--env "-e DISPLAY=:0"'
@@ -211,6 +433,20 @@ function Show-CloudGamingImageChecks {
     if (Test-VastaiCreateOption '--device') { Write-Output 'VastCLI_Device=OK' } else { Write-Output 'VastCLI_Device=UNSET' }
     if (Test-VastaiCreateOption '--gpus') { Write-Output 'VastCLI_Gpus=OK' } else { Write-Output 'VastCLI_Gpus=UNSET' }
     if (Test-VastaiCreateOption '--template_hash') { Write-Output 'VastCLI_TemplateHash=OK' } else { Write-Output 'VastCLI_TemplateHash=UNSET' }
+
+    $vastVmTemplate = Find-VastVmTemplate
+    if ($vastVmTemplate) {
+        $vastVmHash = if (-not [string]::IsNullOrWhiteSpace([string]$vastVmTemplate.hash_id)) { [string]$vastVmTemplate.hash_id } else { $script:FallbackVastTemplateHash }
+        Write-Output 'VastVMTemplate=OK'
+        Write-Output ("VastVMTemplateName=" + $script:FallbackVastTemplateName)
+        Write-Output ("VastVMTemplateHash=" + $vastVmHash)
+        Write-Output 'VastVMOffersRequis=vms_enabled==True num_gpus=1 verified=True dph_total<=0.50 gpu_ram>=8 disk_space>=60'
+    }
+    else {
+        Write-Output 'VastVMTemplate=UNSET'
+        Write-Output ("VastVMTemplateName=" + $script:FallbackVastTemplateName)
+        Write-Output ("VastVMTemplateHashFallback=" + $script:FallbackVastTemplateHash)
+    }
 
     Write-Output 'Requis conteneur: GPU passthrough /dev/nvidia* ; NVIDIA_VISIBLE_DEVICES=all ; NVIDIA_DRIVER_CAPABILITIES=all.'
     Write-Output 'Requis conteneur: Xvfb + DISPLAY=:0 ou image Sunshine headless deja prete.'
@@ -284,8 +520,14 @@ function Show-ModeChoice {
     Write-Output '    Sunshine-core + H264 NVENC + Xorg + NVIDIA'
     Write-Output '    `AUTO_RUN_ONSTART=0`, `cap=0.50`, `disk=60`, matching offre'
     Write-Output ''
+    Write-Output '[VIEWER WEB VAST] (plus rapide, sans Moonlight)'
+    Write-Output '    Les templates VM Vast.ai embarquent deja portal-aio :'
+    Write-Output '    Selkies WebRTC Desktop Viewer (:6100) + noVNC (:6200) + portail (:1111).'
+    Write-Output '    -Viewer both (defaut) | selkies = pas de Sunshine du tout | sunshine'
+    Write-Output ''
     Write-Output 'Parametre : -Mode 1 | -Mode 2'
     Write-Output 'Reporter   : -SkipRclone  | -SkipStorage'
+    Write-Output 'AutoConfig : -AutoConfig (propositions read-only ; aucune creation/installation)'
     Write-Output '===================================================='
 }
 
@@ -432,6 +674,21 @@ function Show-NextSteps {
     Write-Output '# Prerequis OS/conteneur : GPU passthrough, Xvfb/DISPLAY, CAP_SYS_ADMIN + CAP_NET_ADMIN, /dev/net/tun.'
     Write-Output '# Si CLI Vast.ai ne permet pas ces privileges, choisir template/image Option B compatible.'
     Write-Output ''
+    Write-Output '[COMMANDES - OPTION B - TEMPLATE VM VAST.AI]'
+    Write-Output (New-VastVmCreateInstanceCommand -OfferId '<ID_RESCANNE>')
+    Write-Output '# Recherche offre VM : vastai search offers "vms_enabled==True num_gpus=1 verified=True"'
+    Write-Output '# Filtrer : dph_total <= 0.50 ; effectiveDph <= 0.50 ; verified ; VRAM >= 8 Go ; num_gpus=1 ; disk >= 60 ; matchingProjectFilters=true.'
+    Write-Output '# Dans la VM : installer Sunshine + NVIDIA + Tailscale ; verifier DISPLAY/Xorg/Xvfb si besoin ; tester Moonlight.'
+    Write-Output ''
+    Write-Output '[COMMANDES - VIEWER WEB VAST (SELKIES), SANS MOONLIGHT]'
+    Write-Output "  VIEWER=$env:VIEWER"
+    Write-Output '  Detection seule, ne modifie rien :'
+    Write-Output '    vastai execute <ID_INSTANCE> "VIEWER_CHECK_ONLY=1 bash /root/sunshine-vast-vm-setup.sh"'
+    Write-Output '  Sortie : INSTANCE_PORTAL_URL / SELKIES_URL / NOVNC_URL + INSTANCE_PORTAL=OK SELKIES=OK.'
+    Write-Output '  Le portail demande ?token=<OPEN_BUTTON_TOKEN> (/etc/environment) ; SHOW_PORTAL_TOKEN=1 pour l imprimer.'
+    Write-Output '  Selkies = image + son (bureau PipeWire uid 1000) ; noVNC = secours image seule.'
+    Write-Output '  VIEWER=selkies bash sunshine-vast-vm-setup.sh = saute l installation/demarrage de Sunshine.'
+    Write-Output ''
     Write-Output '[OFFRE A RE-SCANNER]'
     Write-Output '  ID re-scanne'
     Write-Output '  dph_total <= 0.50'
@@ -446,6 +703,8 @@ function Show-NextSteps {
     Write-Output '  vastai destroy instance <ID>       # coupe rental + storage ; confirmation explicite'
     Write-Output '  Verifier INSTANCE_COUNT=0'
     Write-Output '========================================================='
+
+    if ($AutoConfig) { Show-CloudGamingAutoConfig }
 }
 
 function Fill-Missing {
@@ -619,6 +878,7 @@ function Show-Checks {
     ) | ForEach-Object { Write-Presence $_ }
 
     if (Test-VastLogin) { Write-Output 'VAST_LOGIN=OK' } else { Write-Output 'VAST_LOGIN=UNSET' }
+    if (Test-ValuePresent 'VIEWER') { Write-Output ('VIEWER=' + $env:VIEWER) } else { Write-Output 'VIEWER=both (defaut)' }
     if (Find-Moonlight) { Write-Output 'Moonlight=OK' } else { Write-Output 'Moonlight=UNSET' }
 
     if (-not (Find-Tailscale)) {
@@ -661,6 +921,11 @@ function Show-Checks {
 }
 
 Show-ModeChoice
+
+if ([string]::IsNullOrWhiteSpace($Viewer)) {
+    $Viewer = if (Test-ValuePresent 'VIEWER') { $env:VIEWER } else { 'both' }
+}
+$env:VIEWER = $Viewer
 
 $selectedMode = $Mode
 if (-not [string]::IsNullOrWhiteSpace($selectedMode)) {

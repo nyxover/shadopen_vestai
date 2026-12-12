@@ -1,0 +1,6 @@
+.tools/
+.playwright-mcp/
+
+# Secrets locaux : ne jamais pousser
+pass.txt
+*.secret

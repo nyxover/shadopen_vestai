@@ -1,0 +1,30 @@
+Dans la VM reste à faire
+========================
+
+1. Vérifier accès root et GPU NVIDIA :
+   - commande : nvidia-smi
+   - vérifier : /dev/nvidia*
+
+2. Installer les pilotes NVIDIA si absents.
+
+3. Installer Sunshine pour Ubuntu 22.04 depuis les paquets officiels Sunshine,
+   ou choisir une VM cloud-gaming avec Sunshine préinstallé.
+
+4. Installer Tailscale.
+
+5. Créer / vérifier Xorg / Xvfb / session bureau, DISPLAY, socket Xorg si nécessaire.
+
+6. Lancer Sunshine.
+
+7. Ouvrir :
+   https://<IP_TAILSCALE_INSTANCE>:47990
+
+8. Tester Moonlight depuis votre PC local vers :
+   <IP_TAILSCALE_INSTANCE>
+
+9. Détruire :
+
+   vastai destroy instance <ID_INSTANCE>
+   vastai show instances -q
+
+   INSTANCE_COUNT=0 attendu.
