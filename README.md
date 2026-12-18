@@ -150,3 +150,7 @@ assets/                         visuel + captures
 - Une instance louée coûte de l'argent **même sans être utilisée** : penser à
   `vastai stop instance` en fin de session.
 - Le portail est protégé par un jeton dans l'URL ; ne pas partager le lien.
+
+## Soutien
+
+☕ Soutenir le projet : https://ko-fi.com/nyxover
